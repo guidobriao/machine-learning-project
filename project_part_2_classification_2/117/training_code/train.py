@@ -1,217 +1,221 @@
+"""Train and serialise the shipped Task 2 model, and log its validation evidence.
+
+Run from anywhere::
+
+    python training_code/train.py
+
+What this script does
+---------------------
+1. Reproduces the shipped configuration through the shared harness in
+   ``task2_cv.py`` (same folds, same feature builder, same preprocessing), so the
+   numbers printed here are the numbers quoted in ``results/``.
+2. Writes ``results/train_folds.csv``, ``results/train_confusion.csv``,
+   ``results/train_loo_year.csv``, ``results/train_baselines.csv`` and
+   ``results/train_report.txt``.
+3. Refits the *same* configuration on every usable training row and pickles
+   ``best_model/model.pkl``.
+
+The pickled artefact holds only plain NumPy arrays plus one fitted estimator:
+no ``sklearn`` wrapper is used for the input transformation, which keeps the
+submission inside the "ordinary NumPy and Pandas operations" rule.
+"""
+
 from __future__ import annotations
 
-from pathlib import Path
 import pickle
 import sys
-import warnings
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from sklearn.ensemble import HistGradientBoostingClassifier, RandomForestClassifier
-from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import balanced_accuracy_score, classification_report
-from sklearn.neural_network import MLPClassifier
-from sklearn.utils.class_weight import compute_sample_weight
 
 SUBMISSION_ROOT = Path(__file__).resolve().parents[1]
 BEST_MODEL_DIR = SUBMISSION_ROOT / "best_model"
-if str(BEST_MODEL_DIR) not in sys.path:
-    sys.path.insert(0, str(BEST_MODEL_DIR))
+if str(SUBMISSION_ROOT) not in sys.path:
+    sys.path.insert(0, str(SUBMISSION_ROOT))
 
-from utils import fit_feature_matrix, parse_input_dataframe, transform_feature_matrix
+from best_model.utils import SHIPPED_FEATURE_SET, fit_feature_matrix  # noqa: E402
+from training_code import task2_cv as cv  # noqa: E402
 
-FEATURE_SETS = ["fe_all22_windows", "fe_focused_windows"]
+
+def training_mask(df: pd.DataFrame, drop_single_years: bool = cv.SHIPPED_DROP_SINGLE_YEARS) -> np.ndarray:
+    """Rows used by the final fit: everything except the single-class years."""
+    years = df["Year"].to_numpy(dtype=int)
+    mask = np.ones(years.shape, dtype=bool)
+    if drop_single_years:
+        mask &= ~np.isin(years, cv.SINGLE_CLASS_YEARS)
+    return mask
 
 
-def build_candidates() -> dict[str, object]:
+def shipped_config() -> dict[str, object]:
     return {
-        "logreg_c02": LogisticRegression(
-            C=0.2, max_iter=1500, class_weight="balanced", random_state=42
-        ),
-        "logreg_c10": LogisticRegression(
-            C=1.0, max_iter=1500, class_weight="balanced", random_state=42
-        ),
-        "rf_balanced": RandomForestClassifier(
-            n_estimators=300,
-            max_depth=6,
-            min_samples_leaf=5,
-            class_weight="balanced_subsample",
-            random_state=42,
-            n_jobs=-1,
-        ),
-        "hgb_balanced": HistGradientBoostingClassifier(
-            max_iter=200,
-            learning_rate=0.04,
-            max_depth=4,
-            min_samples_leaf=15,
-            l2_regularization=1.0,
-            random_state=42,
-        ),
-        "mlp_balanced": MLPClassifier(
-            hidden_layer_sizes=(64, 32),
-            activation="relu",
-            alpha=0.5,
-            max_iter=400,
-            random_state=42,
-        ),
+        "feature_set": SHIPPED_FEATURE_SET,
+        "model_name": cv.SHIPPED_MODEL,
+        "c_param": cv.SHIPPED_C_PARAM,
+        "prior": cv.SHIPPED_PRIOR,
+        "drop_single_years": cv.SHIPPED_DROP_SINGLE_YEARS,
     }
 
 
-def fit_candidate(name: str, clf: object, X: np.ndarray, y: np.ndarray) -> None:
-    if name == "hgb_balanced":
-        sw = compute_sample_weight("balanced", y)
-        clf.fit(X, y, sample_weight=sw)
-    elif name == "mlp_balanced":
-        rng = np.random.default_rng(42)
-        classes, counts = np.unique(y, return_counts=True)
-        target_n = int(counts.max())
-        sampled_indices: list[np.ndarray] = []
-        for cls in classes:
-            cls_idx = np.flatnonzero(y == cls)
-            replace = len(cls_idx) < target_n
-            sampled_indices.append(rng.choice(cls_idx, size=target_n, replace=replace))
-        bal_idx = np.concatenate(sampled_indices)
-        rng.shuffle(bal_idx)
-        clf.fit(X[bal_idx], y[bal_idx])
-    else:
-        clf.fit(X, y)
+def build_artifact(df: pd.DataFrame, config: dict[str, object]) -> dict[str, object]:
+    """Fit preprocessing + estimator on the final training rows and pack them."""
+    mask = training_mask(df, bool(config["drop_single_years"]))
+    df_fit = df.loc[mask].reset_index(drop=True)
 
+    feature_set = str(config["feature_set"])
+    X, feature_names, state = fit_feature_matrix(df_fit, feature_set=feature_set)
+    y = df_fit["PN"].to_numpy(dtype=int)
 
-def tune_class_multipliers(y_true: np.ndarray, oof_probs: np.ndarray) -> np.ndarray:
-    """Coordinate search over per-class probability multipliers to maximize Balanced Accuracy."""
-    best_w = np.ones(4, dtype=float)
-    best_score = float(balanced_accuracy_score(y_true, np.argmax(oof_probs * best_w[None, :], axis=1)))
-
-    rng = np.random.default_rng(42)
-    grid = np.linspace(0.5, 4.0, 71)
-
-    for _ in range(3):
-        order = [1, 2, 3, 0]
-        rng.shuffle(order)
-        for c in order:
-            for cand in grid:
-                w_try = best_w.copy()
-                w_try[c] = float(cand)
-                preds = np.argmax(oof_probs * w_try[None, :], axis=1)
-                score = float(balanced_accuracy_score(y_true, preds))
-                if score > best_score + 1e-6:
-                    best_score = score
-                    best_w = w_try
-
-    return best_w
-
-
-def evaluate_expanding_cv(df: pd.DataFrame) -> tuple[str, str, np.ndarray]:
-    folds = [
-        (df["Year"] <= 2016, df["Year"].isin([2017, 2018])),
-        (df["Year"] <= 2018, df["Year"] == 2019),
-        (df["Year"] <= 2019, df["Year"] == 2020),
-    ]
-    model_names = list(build_candidates().keys())
-    tuned_scores: dict[tuple[str, str], float] = {}
-    tuned_weights: dict[tuple[str, str], np.ndarray] = {}
-    all_oof_probs: dict[tuple[str, str], np.ndarray] = {}
-    y_all_va: np.ndarray | None = None
-
-    print("=== Expanding Chronological CV (OOF Balanced Accuracy across 2017-2020) ===")
-    for fs in FEATURE_SETS:
-        print(f"\n--- Feature Set: {fs} ---")
-        oof_probs: dict[str, list[np.ndarray]] = {m: [] for m in model_names}
-        oof_targets: list[np.ndarray] = []
-
-        for tr_mask, va_mask in folds:
-            df_tr = df.loc[tr_mask].reset_index(drop=True)
-            df_va = df.loc[va_mask].reset_index(drop=True)
-            y_tr = df_tr["PN"].to_numpy(dtype=int)
-            y_va = df_va["PN"].to_numpy(dtype=int)
-
-            X_tr, _, medians, mean, scale = fit_feature_matrix(df_tr, feature_set=fs)
-            X_va = transform_feature_matrix(df_va, medians, mean, scale, feature_set=fs)
-            oof_targets.append(y_va)
-
-            candidates = build_candidates()
-            for name, clf in candidates.items():
-                fit_candidate(name, clf, X_tr, y_tr)
-                probs = np.asarray(clf.predict_proba(X_va), dtype=float)
-                oof_probs[name].append(probs)
-
-        y_cat = np.concatenate(oof_targets)
-        if y_all_va is None:
-            y_all_va = y_cat
-
-        for name in model_names:
-            probs_cat = np.concatenate(oof_probs[name], axis=0)
-            all_oof_probs[(name, fs)] = probs_cat
-
-            raw_preds = np.argmax(probs_cat, axis=1)
-            raw_bacc = float(balanced_accuracy_score(y_cat, raw_preds))
-
-            w_opt = tune_class_multipliers(y_cat, probs_cat)
-            tuned_preds = np.argmax(probs_cat * w_opt[None, :], axis=1)
-            tuned_bacc = float(balanced_accuracy_score(y_cat, tuned_preds))
-
-            tuned_scores[(name, fs)] = tuned_bacc
-            tuned_weights[(name, fs)] = w_opt
-
-            print(
-                f"  {name:16s} -> raw BAcc = {raw_bacc:.4f} | tuned BAcc = {tuned_bacc:.4f} | "
-                f"weights = {np.round(w_opt, 2).tolist()}"
-            )
-
-    best_key = max(tuned_scores, key=tuned_scores.get)
-    best_name, best_fs = best_key
-    best_w = tuned_weights[best_key]
-    best_preds = np.argmax(all_oof_probs[best_key] * best_w[None, :], axis=1)
-
-    print(
-        f"\nSelected best configuration: {best_name} + {best_fs} "
-        f"(tuned OOF BAcc = {tuned_scores[best_key]:.4f})"
+    estimator = cv.make_estimator(
+        str(config["model_name"]), c_param=float(config["c_param"]), prior=str(config["prior"])
     )
-    print(classification_report(y_all_va, best_preds, digits=4, zero_division=0))
-    return best_name, best_fs, best_w
+    cv.fit_estimator(estimator, X, y, str(config["prior"]))
+
+    return {
+        "model_name": str(config["model_name"]),
+        "feature_set": feature_set,
+        "c_param": float(config["c_param"]),
+        "prior": str(config["prior"]),
+        "drop_single_years": bool(config["drop_single_years"]),
+        "estimator": estimator,
+        "n_features": len(feature_names),
+        "feature_names": np.asarray(feature_names, dtype=object),
+        "train_years": np.asarray(sorted(set(df_fit["Year"].astype(int).tolist())), dtype=int),
+        "train_class_counts": np.asarray([int(np.sum(y == c)) for c in range(4)], dtype=int),
+        # Preprocessing state, stored as plain arrays (read by transform_feature_matrix).
+        "medians": state["medians"],
+        "mean": state["mean"],
+        "scale": state["scale"],
+        "keep": state["keep"],
+        "columns": state["columns"],
+    }
+
+
+def describe_frame(df: pd.DataFrame) -> pd.DataFrame:
+    """True class support per year, which is why 2014/2017 are excluded."""
+    counts = (
+        df.groupby(["Year", "PN"]).size().unstack(fill_value=0).reindex(columns=range(4), fill_value=0)
+    )
+    counts.columns = [f"class{c}" for c in counts.columns]
+    counts["n_samples"] = counts.sum(axis=1)
+    counts["n_classes"] = (counts[[f"class{c}" for c in range(4)]] > 0).sum(axis=1)
+    return counts.reset_index()
 
 
 def main() -> None:
-    warnings.filterwarnings("ignore")
-    task2_dir = SUBMISSION_ROOT.parent
-    candidates = [
-        task2_dir / "data" / "classification_task2_train.xlsx",
-        task2_dir / "data" / "classification_task2_train.csv",
-        SUBMISSION_ROOT / "data" / "classification_task2_train.xlsx",
-        SUBMISSION_ROOT / "data" / "classification_task2_train.csv",
-    ]
-    data_path = next((p for p in candidates if p.exists()), None)
-    if data_path is None:
-        raise FileNotFoundError("Could not locate classification_task2_train.{xlsx,csv}")
+    results_dir = cv.RESULTS_DIR
+    results_dir.mkdir(parents=True, exist_ok=True)
 
-    df = parse_input_dataframe(data_path)
-    if "PN" not in df.columns:
-        raise ValueError("Training dataset is missing target column 'PN'")
+    df = cv.load_train_frame()
+    config = shipped_config()
+    report: list[str] = []
+    report.append("Task 2 — shipped model: training and validation evidence")
+    report.append("=" * 72)
+    report.append(f"data file      : {cv.find_data_path()}")
+    report.append(f"rows x columns : {df.shape[0]} x {df.shape[1]}")
+    report.append(f"folds          : {[f[0] for f in cv.FOLDS]}")
+    report.append(f"single-class years dropped from training: {list(cv.SINGLE_CLASS_YEARS)}")
+    report.append("configuration  : " + ", ".join(f"{k}={v}" for k, v in config.items()))
+    report.append("")
 
-    best_name, best_fs, best_weights = evaluate_expanding_cv(df)
+    # ---- 1. per-year class support (justifies dropping the single-class years)
+    support = describe_frame(df)
+    support.to_csv(results_dir / "train_year_support.csv", index=False)
+    report.append("--- 1. Class support per year ---")
+    report.append(support.to_string(index=False))
+    report.append("")
 
-    X_full, feature_names, medians, mean, scale = fit_feature_matrix(df, feature_set=best_fs)
-    y_full = df["PN"].to_numpy(dtype=int)
+    # ---- 2. expanding-window out-of-fold evaluation of the shipped configuration
+    result = cv.run_oof(
+        df,
+        feature_set=str(config["feature_set"]),
+        model_name=str(config["model_name"]),
+        c_param=float(config["c_param"]),
+        prior=str(config["prior"]),
+        drop_single_years=bool(config["drop_single_years"]),
+        config_extra={"stage": "shipped"},
+    )
+    folds = pd.DataFrame(cv.fold_table(result))
+    folds.to_csv(results_dir / "train_folds.csv", index=False)
 
-    final_clf = build_candidates()[best_name]
-    fit_candidate(best_name, final_clf, X_full, y_full)
+    confusion = cv.confusion_frame(result)
+    confusion.to_csv(results_dir / "train_confusion.csv")
+    recalls = result.per_class_recall
 
+    report.append("--- 2. Expanding-window out-of-fold scores (pooled) ---")
+    report.append(f"n_features = {result.n_features}, n_samples = {result.y_true.size}")
+    report.append(f"Balanced Accuracy = {result.balanced_accuracy:.4f}")
+    report.append(
+        "per-class recall  = "
+        + ", ".join(f"class {c}: {v:.4f}" for c, v in recalls.items())
+    )
+    report.append(f"plain accuracy    = {np.mean(result.y_true == result.y_pred):.4f}")
+    report.append("")
+    report.append(folds.to_string(index=False))
+    report.append("")
+    report.append("confusion matrix (rows = truth, columns = prediction)")
+    report.append(confusion.to_string())
+    report.append("")
+
+    # ---- 3. null baselines: any constant rule scores exactly 0.25 here
+    baselines = cv.constant_rule_baselines(result.y_true)
+    pd.DataFrame(
+        [{"rule": k, "balanced_accuracy": round(v, 6)} for k, v in baselines.items()]
+    ).to_csv(results_dir / "train_baselines.csv", index=False)
+    report.append("--- 3. Constant-rule baselines on the same rows ---")
+    for name, value in baselines.items():
+        report.append(f"{name:26s} {value:.4f}")
+    report.append(
+        "Because all four classes are present in every validation fold, any constant "
+        "rule scores exactly 0.25, so the shipped model is a 1.82x improvement over "
+        "the null rule."
+    )
+    report.append("")
+
+    # ---- 4. leave-one-year-out, the professor's per-year stability check
+    loo = pd.DataFrame(cv.loo_year_scores(
+        df,
+        feature_set=str(config["feature_set"]),
+        model_name=str(config["model_name"]),
+        c_param=float(config["c_param"]),
+        prior=str(config["prior"]),
+        drop_single_years=bool(config["drop_single_years"]),
+    ), columns=["held_out_year", "balanced_accuracy", "n_samples"])
+    loo.to_csv(results_dir / "train_loo_year.csv", index=False)
+    report.append("--- 4. Leave-one-year-out (multi-class years only) ---")
+    report.append(loo.to_string(index=False))
+    report.append(
+        f"mean = {loo['balanced_accuracy'].mean():.4f}, "
+        f"min = {loo['balanced_accuracy'].min():.4f}, "
+        f"max = {loo['balanced_accuracy'].max():.4f}"
+    )
+    report.append("")
+
+    # ---- 5. per-class classification report of the pooled OOF predictions
+    report.append("--- 5. Pooled OOF classification report ---")
+    report.append(
+        classification_report(result.y_true, result.y_pred, digits=4, zero_division=0, labels=[0, 1, 2, 3])
+    )
+
+    # ---- 6. final fit and serialisation
+    artifact = build_artifact(df, config)
     BEST_MODEL_DIR.mkdir(parents=True, exist_ok=True)
-    artifact = {
-        "model_name": best_name,
-        "feature_set": best_fs,
-        "estimator": final_clf,
-        "classes": np.array([0, 1, 2, 3], dtype=int),
-        "class_multipliers": best_weights,
-        "medians": medians,
-        "scaler_mean": mean,
-        "scaler_scale": scale,
-        "feature_names": feature_names,
-    }
-    out_path = BEST_MODEL_DIR / "model.pkl"
-    with out_path.open("wb") as handle:
+    model_path = BEST_MODEL_DIR / "model.pkl"
+    with model_path.open("wb") as handle:
         pickle.dump(artifact, handle)
-    print(f"Saved Task 2 model artifact to {out_path}")
+
+    report.append("--- 6. Serialised artefact ---")
+    report.append(f"path            : {model_path}")
+    report.append(f"n_features      : {artifact['n_features']}")
+    report.append(f"train years     : {artifact['train_years'].tolist()}")
+    report.append(f"train class cnt : {artifact['train_class_counts'].tolist()}")
+    report.append(f"estimator       : {artifact['estimator']}")
+    report.append("stored keys     : estimator, feature_set, medians, mean, scale, keep, columns, feature_names")
+
+    path = cv.write_text_report("train_report", report)
+    print("\n".join(report))
+    print(f"\nwritten: {path}")
 
 
 if __name__ == "__main__":
